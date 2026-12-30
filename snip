@@ -1,0 +1,1412 @@
+#!/usr/bin/python3
+# SPDX-License-Identifier: GPL-3.0-only
+# Copyright (C) 2026 sardor-io
+"""Windows 11 Snipping Tool'ga o'xshash skrinshot paneli (KDE Plasma / Wayland).
+
+PrtSc yoki Win+Shift+S bosilganda ekran muzlaydi, tepada panel chiqadi:
+  [📷|🎥]  [Rejim ▾]  [Tahrir]  [Tezkor]  [Matn]  [✕]
+Joyni belgilab sichqonchani qo'yib yuborishingiz bilan rasm buferga
+nusxalanadi va "Rasmlar"/Screenshots papkasiga saqlanadi.
+Kubuntu (KDE Plasma 6, Wayland) uchun moslangan: kunduzgi/tungi mavzuga ergashadi.
+"""
+import fcntl
+import os
+import shutil
+import signal
+import time
+import traceback
+import subprocess
+import sys
+import tempfile
+import threading
+from datetime import datetime
+
+import json
+import re
+from difflib import SequenceMatcher
+
+from PySide6.QtCore import QObject, Signal, Slot, QTimer, QPoint, QPointF, QRect, QRectF, QSize, Qt
+from PySide6.QtGui import (QColor, QCursor, QFont, QGuiApplication,
+                           QIcon, QImage, QKeySequence, QPainter, QPainterPath, QPen, QPixmap)
+from PySide6.QtDBus import QDBusConnection, QDBusInterface
+from PySide6.QtWidgets import (QApplication, QFrame, QGraphicsDropShadowEffect,
+                               QHBoxLayout, QToolButton, QWidget)
+
+def pictures_dir():
+    """Tizimning "Rasmlar" papkasi (~/.config/user-dirs.dirs), topilmasa ~/Pictures."""
+    try:
+        with open(os.path.expanduser("~/.config/user-dirs.dirs")) as f:
+            for line in f:
+                if line.startswith("XDG_PICTURES_DIR="):
+                    d = line.split("=", 1)[1].strip().strip('"').replace("$HOME", os.path.expanduser("~"))
+                    if d:
+                        return d
+    except OSError:
+        pass
+    return os.path.expanduser("~/Pictures")
+
+
+SAVE_DIR = os.path.join(pictures_dir(), "Screenshots")
+MODES = [("rect", "Rectangle", "rect_snip"),
+         ("window", "Window", "window_snip"),
+         ("full", "Full screen", "full_screen_maximize"),
+         ("free", "Freeform", "freeform_snip")]
+
+
+def run_bg(args):
+    subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                     start_new_session=True)
+
+
+def copy_image(path):
+    with open(path, "rb") as f:
+        subprocess.run(["wl-copy", "--type", "image/png"], stdin=f)
+
+
+def copy_text(text):
+    subprocess.run(["wl-copy"], input=text.encode())
+
+
+def new_path():
+    os.makedirs(SAVE_DIR, exist_ok=True)
+    base = os.path.join(SAVE_DIR, datetime.now().strftime("Screenshot_%Y%m%d_%H%M%S"))
+    path, n = base + ".png", 1
+    while os.path.exists(path):  # bir soniyada bir nechta skrinshot - ustiga yozmaymiz
+        path, n = f"{base}_{n}.png", n + 1
+    return path
+
+
+def notify_saved(path, open_editor):
+    """Windows'dagidek: rasm nusxalandi, bildirishnomani bossangiz tahrirlash oynasi ochiladi."""
+    if open_editor:
+        run_bg(["spectacle", "-E", path])
+        return
+    # -t 10000: 10 soniyadan keyin yopiladi; timeout - har ehtimolga qarshi, kutib osilib qolmasin
+    script = ('a=$(timeout 60 notify-send -a Skrinshot -t 10000 -i "$1" -A edit=Tahrirlash -A open=Papkani\\ ochish '
+              '"Skrinshot nusxalandi" "Ctrl+V bilan joylang. Tahrirlash uchun bosing."); '
+              'case "$a" in edit) spectacle -E "$1";; open) xdg-open "$(dirname "$1")";; esac')
+    run_bg(["sh", "-c", script, "sh", path])
+
+
+def kde_dark():
+    """KDE mavzusi hozir qorong'imi? (kunduz/tun almashadi) - oyna fonining yorqinligiga qaraymiz."""
+    try:
+        with open(os.path.expanduser("~/.config/kdeglobals")) as f:
+            section = None
+            for line in f:
+                line = line.strip()
+                if line.startswith("["):
+                    section = line
+                elif section == "[Colors:Window]" and line.startswith("BackgroundNormal="):
+                    r, g, b = (int(x) for x in line.split("=", 1)[1].split(",")[:3])
+                    return 0.299 * r + 0.587 * g + 0.114 * b < 128
+    except (OSError, ValueError):
+        pass
+    return False
+
+
+DARK = kde_dark()
+if DARK:  # Windows 11 qorong'i rejimi ranglari
+    ACCENT = QColor("#4cc2ff")
+    TEXT = QColor("#ffffff")
+    BG = QColor("#2c2c2c")
+    HOVER = QColor(255, 255, 255, 20)
+    PRESSED = QColor(255, 255, 255, 12)
+    BORDER = QColor(0, 0, 0, 120)
+    INK = (255, 255, 255)  # ichki ramka va ajratgichlar rangi
+else:
+    ACCENT = QColor("#0067c0")
+    TEXT = QColor("#1b1b1b")
+    BG = QColor("#f9f9f9")
+    HOVER = QColor(0, 0, 0, 22)
+    PRESSED = QColor(0, 0, 0, 34)
+    BORDER = QColor(0, 0, 0, 70)
+    INK = (0, 0, 0)
+
+
+def shadow(widget, blur=44, dy=10, alpha=120):
+    eff = QGraphicsDropShadowEffect(widget)
+    eff.setBlurRadius(blur)
+    eff.setOffset(0, dy)
+    eff.setColor(QColor(0, 0, 0, alpha))
+    widget.setGraphicsEffect(eff)
+
+
+ICON_DIR = os.path.expanduser("~/.local/share/snip/icons")
+_ICON_CACHE = {}
+
+
+def bold_icon(name, size, dpr):
+    """Windows 11 (Fluent) ikonkasi; topilmasa tizim ikonkasi. Pixmap keshlanadi."""
+    key = (name, size, dpr)
+    pix = _ICON_CACHE.get(key)
+    if pix is None:
+        path = os.path.join(ICON_DIR, name + ".svg")
+        icon = QIcon(path) if os.path.exists(path) else QIcon.fromTheme(name)
+        pix = icon.pixmap(QSize(size, size), dpr)
+        if DARK:  # qora ikonkalarni qorong'i fonda oq qilib bo'yaymiz
+            p = QPainter(pix)
+            p.setCompositionMode(QPainter.CompositionMode_SourceIn)
+            p.fillRect(pix.rect(), TEXT)
+            p.end()
+        _ICON_CACHE[key] = pix
+    return pix
+
+
+class BarButton(QToolButton):
+    """Windows 11 uslubidagi tugma: yumshoq hover, tanlanganda ostida ko'k chiziqcha."""
+
+    def __init__(self, parent, icon, tip, checkable=False, chevron=False, width=42):
+        super().__init__(parent)
+        self.icon_name = icon
+        self.setToolTip(tip)
+        self.setCheckable(checkable)
+        self.setCursor(Qt.ArrowCursor)
+        self.chevron = chevron
+        self.setFixedSize(width + (16 if chevron else 0), 48)
+        self.setAttribute(Qt.WA_Hover)
+        self.badge = 0  # ikonka ustidagi kichik son (masalan tanlangan so'zlar soni)
+
+    def paintEvent(self, _):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        if not self.isEnabled():
+            p.setOpacity(0.35)
+        r = QRectF(self.rect()).adjusted(1, 1, -1, -1)
+        if self.isDown():
+            bg = PRESSED
+        elif self.underMouse() or self.isChecked():
+            bg = HOVER
+        else:
+            bg = None
+        if bg:
+            p.setPen(Qt.NoPen)
+            p.setBrush(bg)
+            p.drawRoundedRect(r, 6, 6)
+        icon_w = 20
+        x = 10 if self.chevron else (self.width() - icon_w) // 2
+        p.drawPixmap(x, (self.height() - icon_w) // 2,
+                     bold_icon(self.icon_name, icon_w, self.devicePixelRatioF()))
+        if self.chevron:
+            pen = QPen(TEXT, 1.5)
+            pen.setCapStyle(Qt.RoundCap)
+            p.setPen(pen)
+            cx, cy = x + icon_w + 10, self.height() / 2 + 1
+            p.drawPolyline([QPointF(cx - 4, cy - 2), QPointF(cx, cy + 2), QPointF(cx + 4, cy - 2)])
+        if self.isChecked():
+            p.setPen(Qt.NoPen)
+            p.setBrush(ACCENT)
+            p.drawRoundedRect(QRectF(self.width() / 2 - 10, self.height() - 6, 20, 4), 2, 2)
+        if self.badge:
+            f = QFont(self.font())
+            f.setPointSizeF(7.5)
+            f.setBold(True)
+            p.setFont(f)
+            text = str(self.badge) if self.badge < 100 else "99+"
+            w = max(16, p.fontMetrics().horizontalAdvance(text) + 8)
+            # ikonkaning o'ng yuqori burchagiga, lekin tugmadan chiqib ketmasin
+            box = QRectF(min(x + icon_w - 6, self.width() - w - 2), 4, w, 16)
+            p.setPen(QPen(BG, 1.5))
+            p.setBrush(ACCENT)
+            p.drawRoundedRect(box, 8, 8)
+            p.setPen(QColor("#000" if DARK else "#fff"))
+            p.drawText(box, Qt.AlignCenter, text)
+
+
+class ModeMenu(QWidget):
+    """Rejim tanlash menyusi (Rectangle / Window / Full screen) - overlay ichida chiziladi."""
+    ROW = 44
+
+    def __init__(self, overlay):
+        super().__init__(overlay)
+        self.ov = overlay
+        self.hover = -1
+        self.setMouseTracking(True)
+        self.setCursor(Qt.ArrowCursor)
+        self.setFixedSize(200, 8 + self.ROW * len(MODES))
+        shadow(self, 30, 8, 60)
+        self.hide()
+
+    def paintEvent(self, _):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        p.setPen(QPen(BORDER, 1))
+        p.setBrush(BG)
+        p.drawRoundedRect(QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5), 8, 8)
+        f = QFont(self.font())
+        f.setPointSizeF(10.5)
+        p.setFont(f)
+        for i, (key, label, icon) in enumerate(MODES):
+            row = QRect(4, 4 + i * self.ROW, self.width() - 8, self.ROW)
+            if i == self.hover or key == self.ov.mode:
+                p.setPen(Qt.NoPen)
+                p.setBrush(HOVER)
+                p.drawRoundedRect(QRectF(row), 5, 5)
+            if key == self.ov.mode:
+                p.setBrush(ACCENT)
+                p.drawRoundedRect(QRectF(row.x(), row.center().y() - 8, 3, 16), 1.5, 1.5)
+            p.drawPixmap(row.x() + 14, row.center().y() - 10, bold_icon(icon, 20, self.devicePixelRatioF()))
+            p.setPen(TEXT)
+            p.drawText(row.adjusted(46, 0, 0, 0), Qt.AlignVCenter, label)
+
+    def row_at(self, pos):
+        i = (pos.y() - 4) // self.ROW
+        return i if 0 <= i < len(MODES) else -1
+
+    def mouseMoveEvent(self, e):
+        self.hover = self.row_at(e.position().toPoint())
+        self.update()
+
+    def leaveEvent(self, _):
+        self.hover = -1
+        self.update()
+
+    def mousePressEvent(self, e):
+        i = self.row_at(e.position().toPoint())
+        self.hide()
+        if i >= 0:
+            self.ov.set_mode(MODES[i][0])
+
+
+class Toolbar(QFrame):
+    def __init__(self, overlay):
+        super().__init__(overlay)
+        self.ov = overlay
+        self.setAttribute(Qt.WA_StyledBackground, False)
+        shadow(self)
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(6, 6, 6, 6)
+        lay.setSpacing(1)
+
+        def btn(*a, **kw):
+            b = BarButton(self, *a, **kw)
+            lay.addWidget(b)
+            return b
+
+        # rasm / tezkor - alohida guruh
+        self.photo = btn("camera", "Skrinshot", True, width=46)
+        self.quick = btn("screenshot", "Tezkor: butun ekranni bir bosishda olish", width=46)
+        self.photo.setChecked(True)
+        self.photo.clicked.connect(lambda: self.photo.setChecked(True))
+        self.quick.clicked.connect(self.ov.finish_full)
+        self.group_end = self.quick
+        lay.addSpacing(3)
+        lay.addWidget(self.sep())
+
+        self.mode_btn = btn("rect_snip", "Rejim", chevron=True)
+        self.mode_btn.clicked.connect(self.ov.toggle_menu)
+        self.update_mode_btn()
+        self.sep_tools = self.sep()
+        lay.addWidget(self.sep_tools)
+
+        self.edit = btn("image_edit", "Olingandan keyin tahrirlash oynasini ochish", True)
+        self.video = btn("video", "Ekranni videoga yozish")
+        self.video.clicked.connect(self.ov.start_recording)
+        self.ocr = btn("scan_text", "Matnni ajratib olish", True)
+        for b in (self.edit, self.ocr):
+            b.toggled.connect(self.ov.update)
+        lay.addWidget(self.sep())
+
+        close = btn("dismiss", "Yopish (Esc)")
+        close.clicked.connect(self.ov.close)
+        self.adjustSize()
+
+    def paintEvent(self, _):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        p.setPen(QPen(BORDER, 1.5))
+        p.setBrush(BG)
+        p.drawRoundedRect(QRectF(self.rect()).adjusted(0.75, 0.75, -0.75, -0.75), 12, 12)
+        # rasm/video guruhi uchun ichki ramka
+        g = QRectF(self.photo.geometry().united(self.group_end.geometry())).adjusted(-2, -2, 2, 2)
+        p.setPen(QPen(QColor(*INK, 40), 1.2))
+        p.setBrush(QColor(*INK, 10))
+        p.drawRoundedRect(g, 8, 8)
+
+    def sep(self):
+        s = QFrame(self)
+        s.setFixedSize(2, 28)
+        s.setStyleSheet("background: rgba(%d,%d,%d,0.18); border-radius: 1px;" % INK)
+        w = QWidget(self)
+        l = QHBoxLayout(w)
+        l.setContentsMargins(5, 0, 5, 0)
+        l.addWidget(s)
+        return w
+
+    def update_mode_btn(self):
+        label, icon = next((l, i) for k, l, i in MODES if k == self.ov.mode)
+        self.mode_btn.icon_name = icon
+        self.mode_btn.setToolTip(f"Rejim: {label}")
+        self.mode_btn.update()
+
+
+WINDOWS_JS = """
+var out = [];
+var ws = workspace.stackingOrder;
+for (var i = 0; i < ws.length; i++) {
+    var w = ws[i];
+    if (!(w.normalWindow || w.dialog) || w.minimized || w.deleted || w.opacity < 0.05) continue;
+    if (w.resourceClass == "xwaylandvideobridge") continue;
+    if (!w.onAllDesktops && w.desktops.indexOf(workspace.currentDesktop) < 0) continue;
+    var g = w.frameGeometry, c = w.clientGeometry;
+    out.push({x: g.x, y: g.y, w: g.width, h: g.height, id: w.internalId.toString(),
+              pid: w.pid, cx: c.x, cy: c.y, cw: c.width, ch: c.height});
+}
+callDBus("SERVICE", "/snip", "org.kde.snip", "windows", JSON.stringify(out));
+"""
+
+
+class WindowSource(QObject):
+    """KWin skripti orqali ochiq oynalar ro'yxatini oladi (~3 ms), Window rejimida ajratib ko'rsatish uchun."""
+
+    def __init__(self, callback):
+        super().__init__()
+        self.callback = callback
+        self.service = f"org.kde.snip.p{os.getpid()}"
+        self.plugin = f"snip-{os.getpid()}"
+        self.script = None
+
+    def start(self):
+        bus = QDBusConnection.sessionBus()
+        if not (bus.registerService(self.service) and
+                bus.registerObject("/snip", "org.kde.snip", self, QDBusConnection.ExportAllSlots)):
+            return
+        rt = os.environ.get("XDG_RUNTIME_DIR", "/tmp")
+        self.script = os.path.join(rt, f"{self.plugin}.js")
+        with open(self.script, "w") as f:
+            f.write(WINDOWS_JS.replace("SERVICE", self.service))
+        sc = QDBusInterface("org.kde.KWin", "/Scripting", "org.kde.kwin.Scripting")
+        reply = sc.call("loadScript", self.script, self.plugin).arguments()
+        if not reply or not isinstance(reply[0], int) or reply[0] < 0:
+            self.cleanup()
+            return
+        QDBusInterface("org.kde.KWin", f"/Scripting/Script{reply[0]}", "org.kde.kwin.Script").call("run")
+
+    def cleanup(self):
+        if self.script is None:
+            return
+        QDBusInterface("org.kde.KWin", "/Scripting", "org.kde.kwin.Scripting").call("unloadScript", self.plugin)
+        if os.path.exists(self.script):
+            os.remove(self.script)
+        self.script = None
+
+    @Slot(str)
+    def windows(self, data):
+        self.cleanup()
+        try:
+            self.callback(json.loads(data))
+        except ValueError:
+            pass
+
+
+class Overlay(QWidget):
+    def __init__(self, img, screen):
+        super().__init__()
+        self.img = img
+        self.shot = QPixmap.fromImage(img)
+        self.dimmed = QPixmap(self.shot)  # xiralashtirilgan nusxa bir marta tayyorlanadi
+        dp = QPainter(self.dimmed)
+        dp.fillRect(self.dimmed.rect(), QColor(0, 0, 0, 120))
+        dp.end()
+        self.dirty = QRect()
+        self.label_font = QFont(self.font())
+        self.label_font.setPointSizeF(10)
+        self.mode = "rect"
+        self.start = self.end = None
+        self.lasso = None  # Freeform uchun chizilgan yo'l
+        self.wins = None   # KWin'dan kelgan oynalar (pastdan tepaga tartibda); None - hali yo'q
+        self.hover = None  # Window rejimida sichqoncha ostidagi oyna
+        self.origin = screen.geometry().topLeft()
+        self.setWindowFlags(Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Tool)
+        self.setCursor(Qt.CrossCursor)
+        self.setMouseTracking(True)
+        self.setScreen(screen)
+        self.setGeometry(screen.geometry())
+        self.bar = Toolbar(self)
+        self.menu = ModeMenu(self)
+        self.place_bar()
+
+    # ---- helpers -------------------------------------------------------
+    def place_bar(self):
+        self.bar.adjustSize()
+        self.bar.move((self.width() - self.bar.width()) // 2, 18)
+
+    def toggle_menu(self):
+        if self.menu.isVisible():
+            self.menu.hide()
+            return
+        b = self.bar.mode_btn
+        self.menu.move(self.bar.mapTo(self, b.geometry().bottomLeft()) + QPoint(-4, 10))
+        self.menu.show()
+        self.menu.raise_()
+
+    def set_mode(self, key):
+        self.mode = key
+        self.bar.update_mode_btn()
+        if key == "full":
+            self.finish_full()
+        elif key == "window":
+            if self.wins is None:
+                self.finish_window()  # ro'yxat yo'q - KWin'ning o'z tanlash usuli
+                return
+            self.hover = self.window_at(self.mapFromGlobal(QCursor.pos()))
+        self.update()
+
+    def set_windows(self, items):
+        wins = []
+        for w in items:
+            r = QRect(round(w["x"]), round(w["y"]), round(w["w"]), round(w["h"]))
+            r.translate(-self.origin)
+            if r.intersects(self.rect()):
+                # client - oynaning ichki qismi (ramkasiz), ekran koordinatalarida: matnni ilovadan olish uchun
+                client = {k: round(w.get("c" + k, w[k])) for k in ("x", "y", "w", "h")}
+                wins.append({"rect": r, "id": w["id"], "pid": w.get("pid", 0), "client": client})
+        self.wins = wins
+        if self.mode == "window":
+            self.hover = self.window_at(self.mapFromGlobal(QCursor.pos()))
+            self.update()
+
+    def window_at(self, pos):
+        """Eng ustdagi, sichqoncha ostidagi oyna (panel ustida bo'lsa - yo'q)."""
+        if self.bar.geometry().contains(pos):
+            return None
+        for w in reversed(self.wins or []):
+            if w["rect"].contains(pos):
+                return w
+        return None
+
+    def start_recording(self):
+        """Video: Spectacle'ning yozish rejimi (joy tanlab Enter, to'xtatish - Win+Shift+R)."""
+        self.hide()
+        run_bg(["spectacle", "-R", "region"])
+        self.close()
+
+    def scale(self):
+        return self.shot.width() / max(1, self.width())
+
+    def to_image_rect(self, r):
+        s = self.scale()
+        return QRect(round(r.x() * s), round(r.y() * s), round(r.width() * s), round(r.height() * s))
+
+    def sel_rect(self):
+        if self.start is None or self.end is None:
+            return QRect()
+        # QRect(nuqta, nuqta) ikkala chekkani ham qo'shadi (+1 px) - aynan tortilgan masofa bo'lsin
+        x1, x2 = sorted((self.start.x(), self.end.x()))
+        y1, y2 = sorted((self.start.y(), self.end.y()))
+        return QRect(x1, y1, x2 - x1, y2 - y1)
+
+    # ---- painting ------------------------------------------------------
+    def paintEvent(self, e):
+        p = QPainter(self)
+        area = e.rect()
+        p.drawPixmap(area, self.dimmed, self.to_image_rect(area))
+        p.setRenderHint(QPainter.Antialiasing)
+        r = self.sel_rect()
+        if r.isValid() and r.width() > 1:
+            vis = r.intersected(area)
+            if not vis.isEmpty():
+                p.drawPixmap(vis, self.shot, self.to_image_rect(vis))
+            p.setPen(QPen(QColor(255, 255, 255, 230), 1))
+            p.setBrush(Qt.NoBrush)
+            p.drawRect(QRectF(r).adjusted(0.5, 0.5, -0.5, -0.5))
+            s = self.scale()
+            self.pill(p, f"{round(r.width() * s)} × {round(r.height() * s)}", self.label_pos(r))
+
+        if self.mode == "window" and self.hover is not None:
+            hr = self.hover["rect"].intersected(self.rect())
+            p.drawPixmap(hr, self.shot, self.to_image_rect(hr))
+            p.setPen(QPen(QColor(255, 255, 255, 235), 2))
+            p.setBrush(Qt.NoBrush)
+            p.drawRect(QRectF(hr).adjusted(1, 1, -1, -1))
+
+        if self.lasso is not None and self.lasso.elementCount() > 1:
+            p.save()
+            p.setClipPath(self.lasso)
+            p.drawPixmap(self.rect(), self.shot)
+            p.restore()
+            p.setPen(QPen(QColor(255, 255, 255, 235), 1.5))
+            p.setBrush(Qt.NoBrush)
+            p.drawPath(self.lasso)
+            r = self.lasso.boundingRect().toRect()
+
+        hint = {"free": "Belgilamoqchi bo'lgan joyni aylantirib chizing",
+                "window": "Rasmga olmoqchi bo'lgan oynani bosing"}.get(self.mode)
+        if self.bar.ocr.isChecked() and self.mode == "rect":
+            hint = "Matn bor joyni belgilang"
+        if hint and not r.isValid():
+            self.pill(p, hint, QPoint(self.width() // 2, self.bar.geometry().bottom() + 34))
+
+    def label_pos(self, r):
+        return QPoint(r.center().x(), r.bottom() + 22 if r.bottom() + 40 < self.height()
+                      else r.bottom() - 22)
+
+    def dirty_rect(self, pos):
+        """Hozirgi holatda o'zgarishi mumkin bo'lgan joy (butun ekran emas)."""
+        if self.lasso is not None:
+            return self.lasso.boundingRect().toRect().adjusted(-4, -4, 4, 4)
+        r = self.sel_rect()
+        if r.isValid():
+            lp = self.label_pos(r)
+            return r.adjusted(-2, -2, 2, 2).united(QRect(lp.x() - 90, lp.y() - 20, 180, 40))
+        return QRect()
+
+    def pill(self, p, text, center):
+        p.setFont(self.label_font)
+        fm = p.fontMetrics()
+        w, h = fm.horizontalAdvance(text) + 24, fm.height() + 12
+        box = QRectF(center.x() - w / 2, center.y() - h / 2, w, h)
+        p.setPen(Qt.NoPen)
+        p.setBrush(QColor(32, 32, 32, 215))
+        p.drawRoundedRect(box, h / 2, h / 2)
+        p.setPen(QColor("white"))
+        p.drawText(box, Qt.AlignCenter, text)
+
+    def closeEvent(self, e):
+        # Panel "Tool" oyna - Qt uni yopganda dasturni o'zi to'xtatmaydi, shuning uchun aniq chiqamiz
+        super().closeEvent(e)
+        QApplication.quit()
+
+    # ---- input ---------------------------------------------------------
+    def keyPressEvent(self, e):
+        if e.key() == Qt.Key_Escape:
+            if self.menu.isVisible():
+                self.menu.hide()
+            else:
+                self.close()
+
+    def mousePressEvent(self, e):
+        if self.menu.isVisible():
+            self.menu.hide()
+            return
+        if e.button() == Qt.RightButton:
+            self.close()
+            return
+        if e.button() != Qt.LeftButton:
+            return
+        pos = e.position().toPoint()
+        if self.mode == "window":
+            if self.wins is None:
+                self.finish_window()
+            elif self.hover is not None:
+                self.finish_window_id(self.hover)
+            # ish stoli bosilsa - hech narsa qilmaymiz (avval aynan shu xato edi)
+            return
+        if self.mode == "full":
+            self.finish_full()
+            return
+        if self.mode == "free":
+            self.lasso = QPainterPath(QPointF(pos))
+            return
+        self.start = self.end = pos
+
+    def mouseMoveEvent(self, e):
+        pos = e.position().toPoint()
+        if self.lasso is not None:
+            self.lasso.lineTo(QPointF(pos))
+        elif self.start is not None:
+            self.end = pos
+        elif self.mode == "window" and self.wins is not None:
+            h = self.window_at(pos)
+            if h is not self.hover:
+                self.hover = h
+                self.update()
+            return
+        else:
+            return  # hech narsa o'zgarmadi - qayta chizish shart emas
+        new = self.dirty_rect(pos)
+        self.update(self.dirty.united(new))
+        self.dirty = new
+
+    def mouseReleaseEvent(self, e):
+        if e.button() == Qt.LeftButton and self.lasso is not None:
+            path, self.lasso = self.lasso, None
+            path.closeSubpath()
+            b = path.boundingRect().toRect()
+            if b.width() < 4 or b.height() < 4:
+                self.update()
+                return
+            self.finish_free(path)
+            return
+        if e.button() != Qt.LeftButton or self.start is None:
+            return
+        self.end = e.position().toPoint()
+        r = self.sel_rect()
+        self.start = self.end = None
+        if r.width() < 4 or r.height() < 4:
+            self.update()
+            return
+        self.finish_rect(r)
+
+    # ---- results -------------------------------------------------------
+    def finish_rect(self, r):
+        if self.bar.ocr.isChecked():
+            self.start_text(r)
+            return
+        self.hide()
+        self.save_and_copy(self.shot.copy(self.to_image_rect(r)))
+        self.close()
+
+    def finish_full(self):
+        if self.bar.ocr.isChecked():
+            self.start_text(self.rect())
+            return
+        self.hide()
+        self.save_and_copy(self.shot)
+        self.close()
+
+    def finish_window(self):
+        """KWin oynalarni ajratib ko'rsatadi - kerakli oynani bosasiz (Esc - bekor)."""
+        self.hide()
+        QApplication.processEvents()
+        img = helper_image("window", timeout=None)
+        if img is not None and not img.isNull():
+            if self.bar.ocr.isChecked():
+                self.do_ocr(img)
+            else:
+                self.save_and_copy(img)
+        self.close()
+
+    def finish_window_id(self, w):
+        """Tanlangan oynaning o'zini olamiz (ustida boshqa oyna bo'lsa ham). Bo'lmasa ekrandan kesamiz."""
+        if self.bar.ocr.isChecked():
+            self.start_text(w["rect"].intersected(self.rect()))
+            return
+        self.hide()
+        img = helper_image("id", w["id"])
+        if img is None or img.isNull():
+            img = self.img.copy(self.to_image_rect(w["rect"].intersected(self.rect())))
+        if self.bar.ocr.isChecked():
+            self.do_ocr(img, w["rect"])
+        else:
+            self.save_and_copy(img)
+        self.close()
+
+    def finish_free(self, path):
+        """Freeform: chizilgan shakl ichidagi qism, tashqarisi shaffof."""
+        if self.bar.ocr.isChecked():
+            self.start_text(path.boundingRect().toRect().intersected(self.rect()))
+            return
+        self.hide()
+        s = self.scale()
+        b = self.to_image_rect(path.boundingRect().toRect()).intersected(self.img.rect())
+        out = QImage(b.size(), QImage.Format_ARGB32_Premultiplied)
+        out.fill(Qt.transparent)
+        p = QPainter(out)
+        p.setRenderHint(QPainter.Antialiasing)
+        p.translate(-b.x(), -b.y())
+        p.scale(s, s)
+        p.setClipPath(path)
+        p.scale(1 / s, 1 / s)
+        p.drawImage(0, 0, self.img)
+        p.end()
+        if self.bar.ocr.isChecked():
+            self.do_ocr(out, path.boundingRect().toRect())
+        else:
+            self.save_and_copy(out)
+        self.close()
+
+    def start_text(self, area):
+        """Matn rejimi: so'zlar ramkada ko'rsatiladi, foydalanuvchi keraklisini o'zi tanlaydi."""
+        self.bar.hide()
+        self.menu.hide()
+        self.text_layer = TextLayer(self, area)
+        self.text_layer.show()
+        self.text_layer.setFocus()
+
+    def end_text(self):
+        """Matn qatlamini yopib, joy belgilashga qaytamiz (T rejimi yoqiq qoladi)."""
+        if getattr(self, "text_layer", None) is None:
+            return
+        self.text_layer.hide()
+        self.text_layer.deleteLater()
+        self.text_layer = None
+        self.start = self.end = None
+        self.bar.show()
+        self.activateWindow()
+        self.setFocus()
+        self.update()
+
+    def save_and_copy(self, pix):
+        path = new_path()
+        pix.save(path, "PNG")
+        copy_image(path)
+        notify_saved(path, self.bar.edit.isChecked())
+
+    def do_ocr(self, pix, area=None):
+        """Matn: avval ilovaning o'zidan (AT-SPI), o'xshamagan qatorlar - OCR (tesseract) orqali.
+        area - belgilangan joy (overlay koordinatalarida); None bo'lsa faqat OCR."""
+        a11y = A11yLookup(area.translated(self.origin), self.wins) if area is not None else None
+        ocr = ""
+        if shutil.which("tesseract"):
+            use = tesseract_langs()
+            with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as f:
+                tmp = f.name
+            pix.save(tmp, "PNG")
+            try:
+                ocr = subprocess.run(["tesseract", tmp, "-", "-l", use],
+                                     capture_output=True, text=True, timeout=30).stdout.strip()
+            except subprocess.TimeoutExpired:
+                ocr = ""
+            os.remove(tmp)
+        found = a11y.result() if a11y else None
+        text, from_app, from_ocr = merge_text(ocr, found)
+        if not text and not shutil.which("tesseract"):
+            run_bg(["notify-send", "-a", "Skrinshot", "-i", "dialog-warning",
+                    "Matnni ajratish uchun tesseract kerak",
+                    "Terminalda: sudo apt install tesseract-ocr tesseract-ocr-rus tesseract-ocr-uzb tesseract-ocr-uzb-cyrl"])
+            return
+        if text:
+            copy_text(text)
+            preview = text if len(text) < 200 else text[:200] + "…"
+            src = ("ilovadan" if not from_ocr else "rasmdan (OCR)" if not from_app
+                   else f"ilovadan {from_app} qator, rasmdan {from_ocr} qator")
+            run_bg(["notify-send", "-a", "Skrinshot", "-i", "insert-text",
+                    f"Matn nusxalandi ({src})", preview])
+        else:
+            run_bg(["notify-send", "-a", "Skrinshot", "-i", "dialog-information",
+                    "Matn topilmadi", "Belgilangan joyda matn aniqlanmadi."])
+
+
+_LANGS = None
+
+
+def tesseract_langs():
+    """Tesseract tillari (bir marta so'raymiz)."""
+    global _LANGS
+    if _LANGS is None:
+        try:
+            langs = subprocess.run(["tesseract", "--list-langs"], capture_output=True, text=True,
+                                   timeout=5).stdout.split()
+        except (OSError, subprocess.SubprocessError):
+            langs = []
+        _LANGS = "+".join(l for l in ("eng", "rus", "uzb", "uzb_cyrl") if l in langs) or "eng"
+    return _LANGS
+
+
+def ocr_words(img, scale_back):
+    """Tesseract'dan so'zlar va ularning joyi: [[(QRectF, so'z), ...] qator bo'yicha]."""
+    use = tesseract_langs()
+    with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as f:
+        tmp = f.name
+    img.save(tmp, "PNG")
+    try:
+        tsv = subprocess.run(["tesseract", tmp, "-", "-l", use, "tsv"], capture_output=True, text=True,
+                             timeout=30).stdout
+    except subprocess.TimeoutExpired:
+        tsv = ""
+    finally:
+        os.remove(tmp)
+    lines = {}
+    for row in tsv.splitlines()[1:]:
+        c = row.split("\t")
+        if len(c) < 12 or c[0] != "5" or not c[11].strip():
+            continue
+        x, y, w, h = (int(v) / scale_back for v in c[6:10])
+        lines.setdefault((int(c[2]), int(c[3]), int(c[4])), []).append((QRectF(x, y, w, h), c[11]))
+    return [lines[k] for k in sorted(lines)]
+
+
+class ActionBar(QFrame):
+    """Yuqoridagi asboblar paneli kabi oq/qorong'i yumaloq fon va soya."""
+
+    def __init__(self, parent):
+        super().__init__(parent)
+        shadow(self, 30, 8, 90)
+
+    def paintEvent(self, _):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        p.setPen(QPen(BORDER, 1.5))
+        p.setBrush(BG)
+        p.drawRoundedRect(QRectF(self.rect()).adjusted(0.75, 0.75, -0.75, -0.75), 12, 12)
+
+
+class _Relay(QObject):
+    """Orqa fondagi o'qish natijasini asosiy oqimga yetkazadi."""
+    done = Signal(object)
+
+
+def read_units(img, s, k, a11y, area):
+    """So'zlar kataklari (joyga nisbatan), ilovadan olingan qatorlar soni, jami qatorlar soni."""
+    if k > 1:
+        img = img.scaled(img.width() * k, img.height() * k, Qt.IgnoreAspectRatio, Qt.SmoothTransformation)
+    lines = ocr_words(img, s * k) if shutil.which("tesseract") else []
+    found = a11y.result()
+    pool_lines, index = build_pool(found)
+    cut = (found or {}).get("cut", "").strip()
+    units, hits = [], 0
+    for n, words in enumerate(lines):
+        text = " ".join(w for _, w in words)
+        score, piece = best_slice(text, pool_lines, index) if pool_lines else (0.0, None)
+        if score >= 0.6 and piece:
+            hits += 1
+            fixed = piece.split()
+            if len(fixed) == len(words):  # so'zlar soni mos - har so'zga ilovadagi aniq yozuv
+                units += [{"rect": r, "text": t, "line": n} for (r, _), t in zip(words, fixed)]
+            else:  # mos emas - butun qator bitta katak
+                box = QRectF(words[0][0])
+                for r, _ in words[1:]:
+                    box = box.united(r)
+                units.append({"rect": box, "text": piece, "line": n})
+        else:
+            units += [{"rect": r, "text": t, "line": n} for r, t in words]
+    if cut and hits * 3 < len(lines):
+        # OCR deyarli mos kelmadi (masalan tesseract bilmaydigan til) - ilova bergan matn bitta katakda
+        return [{"rect": QRectF(0, 0, area.width(), area.height()), "text": cut, "line": 0}], 1, 1
+    return units, hits, len(lines)
+
+
+class TextLayer(QWidget):
+    """Belgilangan joydagi so'zlar ramkada; sichqoncha bilan tortib tanlash, Ctrl+C yoki tugmalar bilan nusxalash.
+    Harflar avval ilovaning o'zidan (AT-SPI), o'xshamasa OCR'dan olinadi.
+    Joyning burchak/qirralaridagi tutqichlarni tortib kattalashtirish-kichraytirish mumkin - matn qayta o'qiladi."""
+    GRIP = 8  # tutqichni ushlash masofasi (px)
+    CURSORS = {"l": Qt.SizeHorCursor, "r": Qt.SizeHorCursor, "t": Qt.SizeVerCursor, "b": Qt.SizeVerCursor,
+               "lt": Qt.SizeFDiagCursor, "rb": Qt.SizeFDiagCursor, "rt": Qt.SizeBDiagCursor, "lb": Qt.SizeBDiagCursor}
+
+    def __init__(self, overlay, area):
+        super().__init__(overlay)
+        self.ov = overlay
+        self.area = area
+        self.units = []  # [{"rect": QRectF, "text": str, "line": int}] o'qish tartibida
+        self.sel = None  # (boshi, oxiri) - units indekslari
+        self.anchor = None
+        self.pending = None  # 1-tegishdagi so'z: 2-tegish oraliqni tanlaydi (touchpad'da tortish noqulay)
+        self.dragged = False
+        self.resizing = None  # tortilayotgan qirralar: "l", "rb" ...
+        self.status = "Matn o'qilmoqda…"
+        self.from_app = self.from_ocr = 0
+        self.setGeometry(overlay.rect())
+        self.setMouseTracking(True)
+        self.setFocusPolicy(Qt.StrongFocus)
+        self.actions = self.make_actions()
+        self.gen = 0  # har o'qishga raqam: eskirgan natijalar tashlab yuboriladi
+        self.relay = _Relay(self)
+        self.relay.done.connect(self.loaded)
+        QTimer.singleShot(30, self.load)  # avval "o'qilmoqda" yozuvi ko'rinsin
+
+    # ---- matnni tayyorlash ----------------------------------------------
+    def load(self):
+        """Matnni orqa fonda o'qiymiz (tesseract 1-3 s) - shu vaqtda panel qotmasin."""
+        ov, area = self.ov, self.area
+        self.gen += 1
+        gen = self.gen
+        a11y = A11yLookup(area.translated(ov.origin), ov.wins)
+        s = ov.scale()
+        img = ov.shot.copy(ov.to_image_rect(area)).toImage()
+        big = s < 1.5 and area.width() * area.height() < 700_000  # mayda yozuv uchun kattalashtiramiz
+
+        def work():
+            try:
+                result = read_units(img, s, 2 if big else 1, a11y, area)
+            except Exception:
+                log(traceback.format_exc())
+                result = ([], 0, 0)
+            try:
+                self.relay.done.emit((gen, area, result))
+            except RuntimeError:  # panel bu orada yopilgan
+                pass
+        threading.Thread(target=work, daemon=True).start()
+
+    @Slot(object)
+    def loaded(self, data):
+        gen, area, (units, hits, lines) = data
+        if gen != self.gen or self.resizing:  # bu orada joy o'zgargan - eski natija kerak emas
+            return
+        for u in units:
+            u["rect"] = u["rect"].translated(area.topLeft()).adjusted(-2, -1, 2, 1)
+        self.units = units
+        self.from_app, self.from_ocr = hits, lines - hits
+        self.status = None if units else "Matn topilmadi, boshqa joyni belgilang"
+        if not units:  # bir oz ko'rsatib, joy belgilashga qaytamiz
+            QTimer.singleShot(500, self.ov.end_text)
+        self.set_sel(None, None)
+        self.actions.setVisible(bool(units))
+        self.place_actions()
+        self.update()
+
+    def make_actions(self):
+        """Nusxalash paneli - yuqoridagi asboblar paneli uslubida, faqat belgilar."""
+        box = ActionBar(self)
+        lay = QHBoxLayout(box)
+        lay.setContentsMargins(6, 6, 6, 6)
+        lay.setSpacing(1)
+        self.btn_all = BarButton(box, "copy_all", "Hammasini nusxalash (Ctrl+A, Ctrl+C)", width=46)
+        self.btn_sel = BarButton(box, "copy", "Tanlanganini nusxalash (Ctrl+C)", width=58)  # nishon (99+) sig'sin
+        self.btn_none = BarButton(box, "deselect", "Tanlovni bekor qilish (Esc)", width=46)
+        close = BarButton(box, "dismiss", "Yopish (Esc)")
+        self.btn_none.clicked.connect(self.clear_sel)
+        self.btn_all.clicked.connect(lambda: self.copy(all_=True))
+        self.btn_sel.clicked.connect(lambda: self.copy())
+        close.clicked.connect(self.ov.close)
+        lay.addWidget(self.btn_all)
+        lay.addWidget(self.btn_sel)
+        lay.addWidget(self.btn_none)
+        lay.addSpacing(3)
+        sep = QFrame(box)
+        sep.setFixedSize(2, 28)
+        sep.setStyleSheet("background: rgba(%d,%d,%d,0.18); border-radius: 1px;" % INK)
+        lay.addWidget(sep, 0, Qt.AlignVCenter)
+        lay.addSpacing(3)
+        lay.addWidget(close)
+        for b in (self.btn_all, self.btn_sel, self.btn_none, close):
+            b.setFocusPolicy(Qt.NoFocus)
+        self.btn_sel.setEnabled(False)
+        self.btn_none.setEnabled(False)
+        box.hide()
+        return box
+
+    def place_actions(self):
+        a, b = self.area, self.actions
+        b.adjustSize()
+        x = min(max(8, a.center().x() - b.width() // 2), self.width() - b.width() - 8)
+        y = a.bottom() + 10 if a.bottom() + 10 + b.height() < self.height() - 8 else a.top() - 10 - b.height()
+        b.move(x, max(8, y))
+
+    # ---- tanlash va nusxalash --------------------------------------------
+    def unit_at(self, pos, nearest=False, pad=0):
+        for i, u in enumerate(self.units):
+            if u["rect"].adjusted(-pad, -pad, pad, pad).contains(QPointF(pos)):
+                return i
+        if not nearest or not self.units:
+            return None
+        def dist(u):  # avval qator (y), keyin x bo'yicha eng yaqini
+            r = u["rect"]
+            dy = 0 if r.top() <= pos.y() <= r.bottom() else min(abs(r.top() - pos.y()), abs(r.bottom() - pos.y()))
+            dx = 0 if r.left() <= pos.x() <= r.right() else min(abs(r.left() - pos.x()), abs(r.right() - pos.x()))
+            return (dy * 4 + dx)
+        return min(range(len(self.units)), key=lambda i: dist(self.units[i]))
+
+    def set_sel(self, a, b):
+        self.sel = (min(a, b), max(a, b)) if a is not None and b is not None else None
+        self.pending = None  # har qanday yangi tanlov 1-tegish kutishini tozalaydi (1-tegish uni keyin o'zi qo'yadi)
+        n = 0 if self.sel is None else self.sel[1] - self.sel[0] + 1
+        self.btn_sel.setEnabled(n > 0)
+        self.btn_none.setEnabled(n > 0)
+        self.btn_sel.badge = n
+        self.btn_sel.update()
+        self.place_actions()
+        self.update()
+
+    def clear_sel(self):
+        self.anchor = None
+        self.set_sel(None, None)
+        self.update()
+
+    def text_of(self, units):
+        out, last = "", None
+        for u in units:
+            if last is not None:
+                out += "\n" if u["line"] != last else " "
+            out += u["text"]
+            last = u["line"]
+        return out
+
+    def copy(self, all_=False):
+        units = self.units if all_ or self.sel is None else self.units[self.sel[0]:self.sel[1] + 1]
+        text = self.text_of(units).strip()
+        if not text:
+            return
+        copy_text(text)
+        src = ("ilovadan" if not self.from_ocr else "rasmdan (OCR)" if not self.from_app
+               else f"ilovadan {self.from_app} qator, rasmdan {self.from_ocr} qator")
+        run_bg(["notify-send", "-a", "Skrinshot", "-i", "insert-text", f"Matn nusxalandi ({src})",
+                text if len(text) < 200 else text[:200] + "…"])
+        self.ov.close()
+
+    # ---- joyni o'zgartirish ----------------------------------------------
+    def edges_at(self, pos):
+        """Sichqoncha qaysi qirra/burchak ustida: "l", "r", "t", "b" yoki "lt", "rb" ... Bo'lmasa ""."""
+        r, g = QRectF(self.area), self.GRIP
+        if not r.adjusted(-g, -g, g, g).contains(pos):
+            return ""
+        h = "l" if abs(pos.x() - r.left()) <= g else "r" if abs(pos.x() - r.right()) <= g else ""
+        v = "t" if abs(pos.y() - r.top()) <= g else "b" if abs(pos.y() - r.bottom()) <= g else ""
+        if (h or v) and self.unit_at(pos, pad=6) is not None:
+            # chetdagi so'z ustida - faqat oq doira (tutqich)ning o'zi o'lchamni o'zgartiradi, qolgani so'zni tanlaydi
+            hx = {"l": r.left(), "r": r.right(), "": r.center().x()}[h]
+            vy = {"t": r.top(), "b": r.bottom(), "": r.center().y()}[v]
+            if abs(pos.x() - hx) > g or abs(pos.y() - vy) > g:
+                return ""
+        return h + v
+
+    def resize_to(self, pos):
+        x, y = round(pos.x()), round(pos.y())
+        r = QRect(self.area)
+        if "l" in self.resizing:
+            r.setLeft(min(x, r.right() - 10))
+        if "r" in self.resizing:
+            r.setRight(max(x, r.left() + 10))
+        if "t" in self.resizing:
+            r.setTop(min(y, r.bottom() - 10))
+        if "b" in self.resizing:
+            r.setBottom(max(y, r.top() + 10))
+        self.area = r.intersected(self.rect())
+        self.update()
+
+    def mousePressEvent(self, e):
+        if e.button() == Qt.RightButton:
+            if self.sel is not None:  # o'ng tugma: avval tanlovni bekor qiladi, keyingisi yopadi
+                self.set_sel(None, None)
+                self.update()
+            else:
+                self.ov.close()
+            return
+        pos = e.position()
+        if e.button() == Qt.LeftButton and self.edges_at(pos):
+            self.resizing = self.edges_at(pos)
+            self.gen += 1  # davom etayotgan o'qish natijasi endi kerak emas
+            self.units, self.status = [], None  # eski kataklar yangi joyga mos emas
+            self.actions.hide()
+            self.set_sel(None, None)
+            return
+        if e.button() != Qt.LeftButton:
+            return
+        if not self.units:
+            if self.status and self.status.startswith("Matn topilmadi"):
+                self.ov.end_text()  # kutib o'tirmasdan darhol qaytish
+            return
+        # so'z atrofida 6 px qo'shimcha zona - touchpad'da aniq mo'ljal olish qiyin
+        i = self.unit_at(pos, pad=6)
+        self.dragged = False
+        if i is None:  # so'z bo'lmagan joyga tegish (joy ichida ham, tashqarida ham) - tanlov bekor
+            self.anchor = None
+            self.set_sel(None, None)
+            self.update()
+            return
+        if self.pending is not None and i != self.pending:  # 2-tegish: oraliqni tanlaymiz
+            start = self.pending
+            self.set_sel(start, i)
+            self.pending = None
+            self.anchor = start
+            return
+        if self.sel is not None and self.sel[0] <= i <= self.sel[1]:  # tanlangan so'zga yana tegish - bekor
+            self.anchor = None
+            self.set_sel(None, None)
+            self.update()
+            return
+        self.anchor = i  # 1-tegish (yoki tortishning boshi)
+        self.set_sel(i, i)
+        self.pending = i
+
+    def mouseMoveEvent(self, e):
+        pos = e.position()
+        if self.resizing:
+            self.resize_to(pos)
+            return
+        edges = self.edges_at(pos)
+        self.setCursor(self.CURSORS[edges] if edges else
+                       Qt.IBeamCursor if self.unit_at(pos) is not None else Qt.ArrowCursor)
+        if self.anchor is not None and e.buttons() & Qt.LeftButton:
+            i = self.unit_at(pos, nearest=True)
+            if i != self.anchor or self.dragged:  # tortish: oraliq darhol tanlanadi, 2-tegish kerak emas
+                self.dragged = True
+                self.pending = None
+                if self.sel != (min(self.anchor, i), max(self.anchor, i)):
+                    self.set_sel(self.anchor, i)
+
+    def mouseReleaseEvent(self, e):
+        self.anchor = None
+        if self.resizing:
+            self.resizing = None
+            self.status = "Matn o'qilmoqda…"
+            self.update()
+            QTimer.singleShot(30, self.load)  # yangi joy bo'yicha qayta o'qiymiz
+
+    def mouseDoubleClickEvent(self, e):
+        i = self.unit_at(e.position())
+        if i is not None:  # ikki marta bosish - butun qatorni tanlash
+            line = self.units[i]["line"]
+            idx = [n for n, u in enumerate(self.units) if u["line"] == line]
+            self.set_sel(idx[0], idx[-1])
+
+    def keyPressEvent(self, e):
+        if e.key() == Qt.Key_Escape:
+            if self.sel is not None:  # avval tanlovni bekor qilamiz, keyingi Esc - yopadi
+                self.set_sel(None, None)
+            else:
+                self.ov.close()
+        elif e.matches(QKeySequence.Copy):
+            self.copy()
+        elif e.matches(QKeySequence.SelectAll) and self.units:
+            self.set_sel(0, len(self.units) - 1)
+
+    # ---- chizish ---------------------------------------------------------
+    def paintEvent(self, _):
+        p = QPainter(self)
+        ov, a = self.ov, self.area
+        p.drawPixmap(a, ov.shot, ov.to_image_rect(a))
+        p.setRenderHint(QPainter.Antialiasing)
+        p.setPen(QPen(QColor(255, 255, 255, 230), 1))
+        p.setBrush(Qt.NoBrush)
+        p.drawRect(QRectF(a).adjusted(0.5, 0.5, -0.5, -0.5))
+        sel_color = QColor(ACCENT)
+        sel_color.setAlpha(110)
+        for i, u in enumerate(self.units):
+            chosen = self.sel is not None and self.sel[0] <= i <= self.sel[1]
+            if chosen:
+                p.setPen(QPen(ACCENT, 1.2))
+                p.setBrush(sel_color)
+            else:
+                p.setPen(QPen(QColor(0, 120, 215, 170), 1))
+                p.setBrush(QColor(255, 255, 255, 40))
+            p.drawRoundedRect(u["rect"], 3, 3)
+        # tutqichlar: 4 burchak + 4 qirra o'rtasi
+        p.setPen(QPen(ACCENT, 1.5))
+        p.setBrush(QColor("white"))
+        for x in (a.left(), a.center().x(), a.right()):
+            for y in (a.top(), a.center().y(), a.bottom()):
+                if (x, y) != (a.center().x(), a.center().y()):
+                    p.drawEllipse(QPointF(x + 0.5, y + 0.5), 4.5, 4.5)
+        if self.resizing:
+            s = ov.scale()
+            ov.pill(p, f"{round(a.width() * s)} × {round(a.height() * s)}", ov.label_pos(a))
+        elif self.status:
+            ov.pill(p, self.status, a.center())
+        elif self.pending is not None:
+            ov.pill(p, "Oxirgi so'zga teging", QPoint(a.center().x(), max(18, a.top() - 22)))
+        elif self.units and self.sel is None:
+            ov.pill(p, "Birinchi va oxirgi so'zga teging (yoki torting) · Ctrl+C · Esc",
+                    QPoint(a.center().x(), max(18, a.top() - 22)))
+
+
+def build_pool(found):
+    """Ilova matni qatorlari va so'z indeksi (OCR qatorlarini tez qidirish uchun)."""
+    pool_lines = [l for t in (found or {}).get("pool", []) for l in t.splitlines() if l.strip()]
+    index = {}
+    for i, l in enumerate(pool_lines):
+        for t in _WORD.findall(l):
+            t = t.lower()
+            for k in (t, *_affixes(t)):
+                index.setdefault(k, set()).add(i)
+    return pool_lines, index
+
+
+A11Y_HELPER = os.path.expanduser("~/.local/share/snip/a11y_text.py")
+
+
+class A11yLookup:
+    """Ilovaning o'zidan matn olish - alohida jarayonda, OCR bilan bir vaqtda ishlaydi
+    (ilova qotib qolsa ham panel osilib qolmaydi)."""
+
+    def __init__(self, sel, wins):
+        self.proc = None
+        if not wins or not os.path.exists(A11Y_HELPER):
+            return
+        data = {"sel": [sel.x(), sel.y(), sel.width(), sel.height()],
+                "wins": [dict(w["client"], pid=w["pid"]) for w in wins if w.get("pid")]}
+        try:
+            self.proc = subprocess.Popen([sys.executable, "-I", A11Y_HELPER], stdin=subprocess.PIPE,
+                                         stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+            self.proc.stdin.write(json.dumps(data))
+            self.proc.stdin.close()
+        except OSError:
+            self.proc = None
+
+    def result(self):
+        if self.proc is None:
+            return None
+        try:
+            out, _ = self.proc.communicate(timeout=3)
+            return json.loads(out)
+        except (subprocess.TimeoutExpired, ValueError):
+            self.proc.kill()
+            return None
+
+
+_WORD = re.compile(r"\w{2,}")
+
+
+def _affixes(tok):
+    """So'zning boshi va oxiri (3 va 4 harf) - alohida kalit sifatida."""
+    return tuple(k for n in (3, 4) if len(tok) >= n for k in ("^" + tok[:n], "$" + tok[-n:]))
+
+
+def best_slice(line, pool_lines, index):
+    """OCR qatoriga eng o'xshash bo'lakni ilova matnidan topamiz. (o'xshashlik 0..1, bo'lak)"""
+    toks = {t.lower() for t in _WORD.findall(line)}
+    toks |= {k for t in list(toks) for k in _affixes(t)}  # OCR yopishtirgan/bo'lgan so'zlar boshi-oxiridan topilsin
+    # nomzodlar: umumiy so'zlari ko'p qatorlar; kam uchraydigan so'z ko'proq ball beradi.
+    # Faqat eng yaxshi 25 tasini aniq solishtiramiz (katta sahifa/terminal tarixida ham tez bo'lsin)
+    weight = {}
+    for t in toks:
+        ids = index.get(t, ())
+        for i in ids:
+            weight[i] = weight.get(i, 0.0) + 1.0 / len(ids)
+    cands = sorted(weight, key=weight.get, reverse=True)[:25]
+    want = len(line.replace(" ", "")) or 1
+    best = (0.0, None)
+    for i in cands:
+        pl = pool_lines[i]
+        blocks = [b for b in SequenceMatcher(None, line, pl, autojunk=False).get_matching_blocks() if b.size]
+        if not blocks:
+            continue
+        # eng uzun mos bo'lak atrofida zich joylashgan bo'laklarni olamiz (uzoqdagi tasodifiy harflar emas)
+        k = max(range(len(blocks)), key=lambda n: blocks[n].size)
+        lo = hi = k
+        while lo > 0 and blocks[lo].b - (blocks[lo - 1].b + blocks[lo - 1].size) <= 2 * (blocks[lo].a - blocks[lo - 1].a - blocks[lo - 1].size) + 3:
+            lo -= 1
+        while hi + 1 < len(blocks) and blocks[hi + 1].b - (blocks[hi].b + blocks[hi].size) <= 2 * (blocks[hi + 1].a - blocks[hi].a - blocks[hi].size) + 3:
+            hi += 1
+        keep = blocks[lo:hi + 1]
+        matched = sum(len(line[b.a:b.a + b.size].replace(" ", "")) for b in keep)
+        score = matched / want
+        if score > best[0]:
+            first, last = keep[0], keep[-1]
+            # OCR qatorining mos kelmagan boshi/oxiri ham ilova qatoridan olinsin (u yerda harf xato bo'lishi mumkin),
+            # lekin faqat ilova qatorida shuncha belgi bo'lsa
+            head = min(first.a, first.b)
+            tail = min(len(line) - last.a - last.size, len(pl) - last.b - last.size)
+            start, end = first.b - head, last.b + last.size + tail
+            # so'z o'rtasida boshlanib/tugab qolmasin - OCR chetdagi harfni tushirib qoldirgan bo'lishi mumkin
+            while start > 0 and pl[start - 1].isalnum() and pl[start].isalnum():
+                start -= 1
+            while 0 < end < len(pl) and pl[end - 1].isalnum() and pl[end].isalnum():
+                end += 1
+            # ilova qatoriga sig'magan OCR qismlari (masalan yorliq yonidagi qiymat: "Temperature:" + "32.6°C") yo'qolmasin
+            before = line[:first.a - head].strip()
+            after = line[last.a + last.size + tail:].strip()
+            best = (score, " ".join(t for t in (before, pl[start:end].strip(), after) if t))
+    return best
+
+
+def merge_text(ocr, found):
+    """OCR qatorlarini ilova matni bilan almashtiramiz. Natija: (matn, ilovadan qatorlar, OCR qatorlar)."""
+    cut = (found or {}).get("cut", "").strip()
+    if not ocr:
+        return cut, len(cut.splitlines()) if cut else 0, 0
+    pool_lines, index = build_pool(found)
+    out, hits, total = [], 0, 0
+    for line in ocr.splitlines():
+        if not line.strip():
+            out.append("")
+            continue
+        total += 1
+        score, piece = best_slice(line, pool_lines, index) if pool_lines else (0.0, None)
+        if score >= 0.6 and piece:
+            out.append(piece)
+            hits += 1
+        else:
+            out.append(line)
+    # OCR deyarli hech narsaga mos kelmadi (masalan tesseract bilmaydigan til) - ilova bergan matn yaxshiroq
+    if cut and hits * 3 < total:
+        return cut, len(cut.splitlines()), 0
+    return re.sub(r"\n{3,}", "\n\n", "\n".join(out)).strip(), hits, total - hits
+
+def helper_image(*args, timeout=5):
+    """snip-grab yordamchisidan rasm olish (KWin ScreenShot2). Bo'lmasa None."""
+    helper = os.path.join(os.path.dirname(os.path.realpath(__file__)), "snip-grab")
+    try:
+        out = subprocess.run([helper, *args], capture_output=True, timeout=timeout).stdout
+        head, data = out.split(b"\n", 1)
+        w, h, stride, fmt = map(int, head.split())
+        if w and h and len(data) >= stride * h:
+            return QImage(data, w, h, stride, QImage.Format(fmt)).copy()
+    except (OSError, ValueError, subprocess.SubprocessError):
+        pass
+    return None
+
+
+def grab_screen(name=None):
+    """Ekranni KWin'dan to'g'ridan-to'g'ri olamiz (~20 ms). Bo'lmasa Spectacle (~600 ms)."""
+    for args in ((("screen", name),) if name else ()) + ((),):
+        img = helper_image(*args)
+        if img is not None:
+            return img
+    with tempfile.NamedTemporaryFile(suffix=".png") as f:
+        subprocess.run(["spectacle", "-b", "-n", "-m", "-o", f.name])
+        return QImage(f.name)
+
+
+LOG = os.path.expanduser("~/.cache/snip.log")
+PIDFILE = os.path.join(os.environ.get("XDG_RUNTIME_DIR", "/tmp"), "snip.pid")
+
+
+def log(msg):
+    try:
+        os.makedirs(os.path.dirname(LOG), exist_ok=True)
+        with open(LOG, "a") as f:
+            f.write(datetime.now().strftime("%Y-%m-%d %H:%M:%S ") + msg + "\n")
+    except OSError:
+        pass
+
+
+def take_over_instance():
+    """PrtSc qayta bosilsa - oldingi (masalan, osilib qolgan) nusxani yopib, o'rniga ochilamiz.
+    Qulf bilan: bir vaqtda bir nechta ishga tushsa ham oxir-oqibat bittasi qoladi."""
+    try:
+        fd = os.open(PIDFILE, os.O_RDWR | os.O_CREAT, 0o600)
+    except OSError:
+        return
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        old = os.read(fd, 32).decode().strip()
+        if old.isdigit() and int(old) != os.getpid():
+            try:
+                with open(f"/proc/{old}/cmdline", "rb") as f:
+                    args = f.read().split(b"\0")
+                # aynan snip dasturining o'zi bo'lsin ("xembedsniproxy" kabi nomida "snip" bor jarayonlar emas)
+                if any(os.path.basename(a) == b"snip" for a in args[:2]):
+                    os.kill(int(old), signal.SIGTERM)
+            except OSError:
+                pass
+        os.lseek(fd, 0, os.SEEK_SET)
+        os.ftruncate(fd, 0)
+        os.write(fd, str(os.getpid()).encode())
+    finally:
+        os.close(fd)  # qulf ham shu bilan ochiladi
+
+
+def release_instance():
+    try:
+        with open(PIDFILE) as f:
+            if f.read().strip() == str(os.getpid()):
+                os.remove(PIDFILE)
+    except OSError:
+        pass
+
+
+def main():
+    t0 = time.monotonic()
+    take_over_instance()
+
+    def on_error(*exc):
+        # Har qanday kutilmagan xato: ekranni muzlatib qoldirmaymiz - logga yozib chiqib ketamiz
+        log("".join(traceback.format_exception(*exc)))
+        app = QApplication.instance()
+        if app:
+            app.exit(1)
+    sys.excepthook = on_error
+
+    app = QApplication(sys.argv)
+    app.setApplicationName("snip")
+    app.setDesktopFileName("snip")
+    QIcon.setThemeSearchPaths(QIcon.themeSearchPaths() + ["/usr/share/icons"])
+    QIcon.setThemeName("breeze")  # panel oq, shuning uchun doim yorug' ikonkalar
+    screen = QGuiApplication.screenAt(QCursor.pos()) or QGuiApplication.primaryScreen()
+    img = grab_screen(screen.name())
+    if img.isNull():
+        log("ekranni rasmga olib bo'lmadi")
+        release_instance()
+        return 1
+    run_bg(["gdbus", "call", "--session", "-d", "org.a11y.Bus", "-o", "/org/a11y/bus", "-m",
+            "org.freedesktop.DBus.Properties.Set", "org.a11y.Status", "IsEnabled", "<true>"])
+    ov = Overlay(img, screen)
+    ov.showFullScreen()
+    src = WindowSource(ov.set_windows)
+    src.start()
+    if "--selftest" in sys.argv:
+        def done():
+            print(f"{(time.monotonic() - t0) * 1000:.0f}", flush=True)
+            ov.close()
+        QTimer.singleShot(0, done)
+    try:
+        return app.exec()
+    finally:
+        src.cleanup()
+        release_instance()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

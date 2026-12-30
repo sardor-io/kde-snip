@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Skrinshot (Windows uslubi)
+Comment=Windows Snipping Tool'ga o'xshash skrinshot paneli
+Exec=@HOME@/.local/bin/snip
+Icon=spectacle
+Terminal=false
+Categories=Utility;
+NoDisplay=false
+X-KDE-Shortcuts=Print,Meta+Shift+S
